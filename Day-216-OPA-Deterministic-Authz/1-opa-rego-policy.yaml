@@ -1,0 +1,175 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opa-agent-policies
+  namespace: default
+data:
+  agent_authz.rego: |
+    package matrix.agent.authz
+
+    import rego.v1
+
+    default decision := {
+        "action": "BLOCK",
+        "reason": "Default deny: no matching authorization rule",
+    }
+
+    trusted_agents := {
+        "spiffe://matrix.internal/ns/default/sa/autonomous-agent-sa",
+        "spiffe://matrix.internal/ns/default/sa/autonomous-sre-agent",
+    }
+
+    read_only_tools := {
+        "get_physical_hardware_state",
+        "query_vector_memory",
+        "list_cluster_pods",
+    }
+
+    human_gated_tools := {
+        "scale_deployment",
+        "execute_autonomous_pentest",
+        "patch_network_policy",
+    }
+
+    forbidden_tools := {
+        "delete_namespace",
+        "drop_qdrant_collection",
+        "disable_tetragon_policy",
+    }
+
+    known_tools := (read_only_tools | human_gated_tools) | forbidden_tools
+
+    is_trusted_agent if {
+        input.spiffe_id in trusted_agents
+    }
+
+    has_valid_replay_guard if {
+        is_string(input.nonce)
+        count(input.nonce) >= 8
+        is_number(input.ttl_seconds)
+        input.ttl_seconds > 0
+        input.ttl_seconds <= 300
+    }
+
+    evidence_hash := crypto.sha256(sprintf("%s|%s|%s|%s|%v", [
+        object.get(input, "prev_hash", "GENESIS"),
+        object.get(input, "spiffe_id", "UNKNOWN"),
+        object.get(input, "tool", "UNKNOWN"),
+        object.get(input, "nonce", "NONE"),
+        object.get(input, "ttl_seconds", 0),
+    ]))
+
+    decision := {
+        "action": "BLOCK",
+        "reason": "Untrusted or missing SPIFFE workload identity",
+        "evidence_hash": evidence_hash,
+    } if {
+        not is_trusted_agent
+    }
+
+    decision := {
+        "action": "BLOCK",
+        "reason": "Replay guard violation: nonce must be >= 8 chars and TTL between 1-300s",
+        "evidence_hash": evidence_hash,
+    } if {
+        is_trusted_agent
+        not has_valid_replay_guard
+    }
+
+    decision := {
+        "action": "BLOCK",
+        "reason": sprintf("Destructive MCP tool '%s' is permanently forbidden", [input.tool]),
+        "evidence_hash": evidence_hash,
+    } if {
+        is_trusted_agent
+        has_valid_replay_guard
+        input.tool in forbidden_tools
+    }
+
+    decision := {
+        "action": "REQUIRE_HUMAN",
+        "reason": sprintf("Tool '%s' mutates cluster state; async human approval required", [input.tool]),
+        "callback_mode": "async_webhook",
+        "evidence_hash": evidence_hash,
+    } if {
+        is_trusted_agent
+        has_valid_replay_guard
+        input.tool in human_gated_tools
+    }
+
+    decision := {
+        "action": "ALLOW",
+        "reason": sprintf("Authorized read-only MCP invocation for '%s'", [input.tool]),
+        "evidence_hash": evidence_hash,
+    } if {
+        is_trusted_agent
+        has_valid_replay_guard
+        input.tool in read_only_tools
+    }
+
+    decision := {
+        "action": "BLOCK",
+        "reason": sprintf("Default deny: unrecognized MCP tool '%s'", [input.tool]),
+        "evidence_hash": evidence_hash,
+    } if {
+        is_trusted_agent
+        has_valid_replay_guard
+        not input.tool in known_tools
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opa-policy-engine
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: opa-pdp
+  template:
+    metadata:
+      labels:
+        app: opa-pdp
+    spec:
+      containers:
+      - name: opa
+        image: openpolicyagent/opa:1.21.4-static
+        args:
+          - "run"
+          - "--server"
+          - "--addr=0.0.0.0:8181"
+          - "--log-level=info"
+          - "/policies/agent_authz.rego"
+        ports:
+        - containerPort: 8181
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8181
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        resources:
+          limits:
+            cpu: "250m"
+            memory: "256Mi"
+        volumeMounts:
+        - name: rego-policies
+          mountPath: /policies
+          readOnly: true
+      volumes:
+      - name: rego-policies
+        configMap:
+          name: opa-agent-policies
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opa-pdp-svc
+  namespace: default
+spec:
+  selector:
+    app: opa-pdp
+  ports:
+  - port: 8181
+    targetPort: 8181
