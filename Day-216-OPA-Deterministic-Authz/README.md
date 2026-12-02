@@ -1,0 +1,8 @@
+## Day 216: Deterministic Agent Authorization (Open Policy Agent & Rego)
+
+**Objective:** Replace probabilistic guardrails with a mathematically deterministic runtime control boundary (`ALLOW` / `REQUIRE_HUMAN` / `BLOCK`) that binds SPIFFE workload identities to granular MCP tool permissions, enforces single-use nonce replay guards, and maintains an off-context SHA-256 hash-chained evidence ledger.
+
+### Architecture & Engineering Logs
+1. **Policy Decision Point (OPA PDP):** Deployed the static `openpolicyagent/opa:1.21.4-static` engine mounted with a Rego v1 policy (`matrix.agent.authz`). Engineered six mutually exclusive, fail-closed authorization rules evaluating trusted SPIFFE URIs, TTL/nonce boundaries, and tiered MCP tool risk profiles.
+2. **Policy Enforcement Point (FastAPI PEP):** Authored a stateful enforcement gateway fronting the OPA REST API. Implemented an in-memory single-use nonce registry to block `ALLOW` payload replay attacks, non-blocking HTTP `202 Accepted` webhook tickets for `REQUIRE_HUMAN` states, and an externalized hash-chained audit ledger decoupled from LLM context windows.
+3. **Five-Vector Boundary Audit:** Executed a live five-scenario test suite validating `200 ALLOW`, `403 BLOCK` on replayed nonces, `202 REQUIRE_HUMAN` on state mutations, `403 BLOCK` on destructive commands, and `403 BLOCK` on rogue SPIFFE identities, followed by full cryptographic verification of the resulting hash chain.
