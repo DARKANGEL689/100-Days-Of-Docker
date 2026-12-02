@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pep-gateway-source
+  namespace: default
+data:
+  pep_gateway.py: |
+    import hashlib
+    import json
+    import time
+    import urllib.request
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from pydantic import BaseModel
+
+    app = FastAPI()
+
+    OPA_URL = "http://opa-pdp-svc:8181/v1/data/matrix/agent/authz/decision"
+    used_nonces: dict[str, float] = {}
+    evidence_chain: list[dict] = []
+
+    class ToolInvocationRequest(BaseModel):
+        spiffe_id: str
+        tool: str
+        nonce: str
+        ttl_seconds: int = 60
+
+    def prune_expired_nonces(now: float) -> None:
+        expired = [k for k, exp in used_nonces.items() if exp <= now]
+        for k in expired:
+            del used_nonces[k]
+
+    @app.post("/v1/mcp/authorize")
+    def authorize_tool_call(payload: ToolInvocationRequest):
+        now = time.time()
+        prune_expired_nonces(now)
+        prev_hash = evidence_chain[-1]["evidence_hash"] if evidence_chain else "GENESIS"
+
+        if payload.nonce in used_nonces:
+            replay_hash = hashlib.sha256(
+                f"{prev_hash}|{payload.spiffe_id}|{payload.tool}|{payload.nonce}|REPLAY".encode()
+            ).hexdigest()
+            record = {
+                "step": len(evidence_chain) + 1,
+                "timestamp": int(now),
+                "spiffe_id": payload.spiffe_id,
+                "tool": payload.tool,
+                "nonce": payload.nonce,
+                "prev_hash": prev_hash,
+                "action": "BLOCK",
+                "reason": f"REPLAY_ATTACK_DETECTED: Nonce '{payload.nonce}' already consumed",
+                "evidence_hash": replay_hash,
+            }
+            evidence_chain.append(record)
+            return JSONResponse(status_code=403, content=record)
+
+        opa_payload = json.dumps({
+            "input": {
+                "spiffe_id": payload.spiffe_id,
+                "tool": payload.tool,
+                "nonce": payload.nonce,
+                "ttl_seconds": payload.ttl_seconds,
+                "prev_hash": prev_hash,
+            }
+        }).encode("utf-8")
+
+        req = urllib.request.Request(
+            OPA_URL,
+            data=opa_payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            opa_result = json.loads(resp.read().decode("utf-8")).get("result", {})
+
+        action = opa_result.get("action", "BLOCK")
+        reason = opa_result.get("reason", "Policy evaluation failed")
+        ev_hash = opa_result.get("evidence_hash") or hashlib.sha256(
+            f"{prev_hash}|{payload.spiffe_id}|{payload.tool}|{payload.nonce}".encode()
+        ).hexdigest()
+
+        if len(payload.nonce) >= 8:
+            used_nonces[payload.nonce] = now + max(1, min(payload.ttl_seconds, 300))
+
+        record = {
+            "step": len(evidence_chain) + 1,
+            "timestamp": int(now),
+            "spiffe_id": payload.spiffe_id,
+            "tool": payload.tool,
+            "nonce": payload.nonce,
+            "prev_hash": prev_hash,
+            "action": action,
+            "reason": reason,
+            "evidence_hash": ev_hash,
+        }
+        evidence_chain.append(record)
+
+        if action == "ALLOW":
+            return JSONResponse(status_code=200, content=record)
+        if action == "REQUIRE_HUMAN":
+            return JSONResponse(
+                status_code=202,
+                content={
+                    **record,
+                    "callback_mode": "async_webhook",
+                    "approval_ticket": f"approval-{payload.nonce}",
+                },
+            )
+        return JSONResponse(status_code=403, content=record)
+
+    @app.get("/v1/evidence/chain")
+    def get_evidence_chain():
+        return {"chain_length": len(evidence_chain), "ledger": evidence_chain}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mcp-policy-gateway
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mcp-pep
+  template:
+    metadata:
+      labels:
+        app: mcp-pep
+    spec:
+      containers:
+      - name: pep
+        image: python:3.10-slim
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            pip install fastapi uvicorn > /dev/null 2>&1
+            uvicorn pep_gateway:app --app-dir /workspace --host 0.0.0.0 --port 8080
+        ports:
+        - containerPort: 8080
+        volumeMounts:
+        - name: code-volume
+          mountPath: /workspace
+      volumes:
+      - name: code-volume
+        configMap:
+          name: pep-gateway-source
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mcp-policy-gateway-svc
+  namespace: default
+spec:
+  selector:
+    app: mcp-pep
+  ports:
+  - port: 8080
+    targetPort: 8080
