@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vault-attested-agent
+  namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vault-secured-agent
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vault-secured-agent
+  template:
+    metadata:
+      labels:
+        app: vault-secured-agent
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/role: "ai-agent-role"
+        vault.hashicorp.com/template-static-secret-render-interval: "5s"
+        vault.hashicorp.com/agent-inject-secret-ai-credentials.json: "matrix-kv/data/agents/llm-gateway"
+        vault.hashicorp.com/agent-inject-template-ai-credentials.json: |
+          {{- with secret "matrix-kv/data/agents/llm-gateway" -}}
+          {
+            "llm_api_key": "{{ .Data.data.api_key }}",
+            "qdrant_token": "{{ .Data.data.qdrant_token }}"
+          }
+          {{- end -}}
+    spec:
+      serviceAccountName: vault-attested-agent
+      containers:
+      - name: agent
+        image: python:3.10-slim
+        command: ["/bin/sh", "-c", "sleep 3600"]
+        resources:
+          limits:
+            cpu: "100m"
+            memory: "128Mi"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rogue-secret-harvester
+  namespace: default
+  labels:
+    app: rogue-harvester
+spec:
+  serviceAccountName: default
+  containers:
+  - name: harvester
+    image: python:3.10-slim
+    command: ["/bin/sh", "-c", "sleep 3600"]
+    resources:
+      limits:
+        cpu: "100m"
+        memory: "128Mi"
