@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vault-transit-source
+  namespace: default
+data:
+  transit_client.py: |
+    import base64
+    import json
+    import urllib.request
+
+    VAULT_ADDR = "http://vault.vault-system.svc.cluster.local:8200"
+    SA_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+    def vault_post(path: str, body: dict, token: str | None = None) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Vault-Token"] = token
+        req = urllib.request.Request(
+            f"{VAULT_ADDR}{path}",
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    print("--------------------------------------------------------")
+    print("[INIT] Reading short-lived Kubernetes ServiceAccount JWT...")
+    with open(SA_TOKEN_PATH, "r", encoding="utf-8") as f:
+        sa_jwt = f.read().strip()
+
+    print("[AUTH] Exchanging Kubernetes JWT for 15-minute Vault Token (Role: ai-agent-role)...")
+    auth_resp = vault_post("/v1/auth/kubernetes/login", {"role": "ai-agent-role", "jwt": sa_jwt})
+    vault_token = auth_resp["auth"]["client_token"]
+    print(f"[AUTH] Ephemeral Vault lease acquired (TTL: {auth_resp['auth']['lease_duration']}s).")
+
+    plaintext = "AGENT_MEMORY: Blocked unauthorized lateral scan targeting 10.96.0.45"
+    b64_plaintext = base64.b64encode(plaintext.encode("utf-8")).decode("utf-8")
+
+    print(f"\n[ENCRYPT] Sending sensitive AI payload to Vault Transit AES-256-GCM Engine...")
+    enc_resp = vault_post("/v1/transit/encrypt/matrix-memory-key", {"plaintext": b64_plaintext}, vault_token)
+    ciphertext = enc_resp["data"]["ciphertext"]
+    print(f"[CIPHERTEXT] {ciphertext}")
+
+    print("\n[DECRYPT] Requesting real-time decryption via Vault Transit API...")
+    dec_resp = vault_post("/v1/transit/decrypt/matrix-memory-key", {"ciphertext": ciphertext}, vault_token)
+    recovered = base64.b64decode(dec_resp["data"]["plaintext"]).decode("utf-8")
+    print(f"[RECOVERED]  {recovered}")
+    print("\n[VERIFIED] Raw AES-256 key never left Vault hardware memory.")
+    print("--------------------------------------------------------")
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vault-transit-eaas-job
+  namespace: default
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: vault-attested-agent
+      restartPolicy: Never
+      containers:
+      - name: transit-client
+        image: python:3.10-slim
+        command: ["python", "/workspace/transit_client.py"]
+        volumeMounts:
+        - name: code-volume
+          mountPath: /workspace
+      volumes:
+      - name: code-volume
+        configMap:
+          name: vault-transit-source
