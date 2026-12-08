@@ -1,0 +1,68 @@
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: enforce-verified-ai-supply-chain
+spec:
+  webhookConfiguration:
+    failurePolicy: Fail
+    timeoutSeconds: 30
+  background: false
+  rules:
+  - name: verify-cosign-signature
+    match:
+      any:
+      - resources:
+          kinds:
+          - Pod
+          namespaces:
+          - matrix-supply-chain
+    verifyImages:
+    - imageReferences:
+      - "ghcr.io/kyverno/test-verify-image*"
+      failureAction: Enforce
+      mutateDigest: true
+      verifyDigest: true
+      required: true
+      attestors:
+      - count: 1
+        entries:
+        - keys:
+            publicKeys: |-
+              -----BEGIN PUBLIC KEY-----
+              MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8nXRh950IZbRj8Ra/N9sbqOPZrfM
+              5/KAQN0/KjHcorm/J5yctVd7iEcnessRQjU917hmKO6JWVGHpDguIyakZA==
+              -----END PUBLIC KEY-----
+            rekor:
+              ignoreTlog: true
+            ctlog:
+              ignoreSCT: true
+  - name: block-mutable-latest-tags
+    match:
+      any:
+      - resources:
+          kinds:
+          - Pod
+          namespaces:
+          - matrix-supply-chain
+    validate:
+      failureAction: Enforce
+      message: "Supply chain violation: mutable ':latest' tags are forbidden. Pin an explicit signed tag or SHA-256 digest."
+      pattern:
+        spec:
+          containers:
+          - image: "!*:latest"
+  - name: require-explicit-tag-or-digest
+    match:
+      any:
+      - resources:
+          kinds:
+          - Pod
+          namespaces:
+          - matrix-supply-chain
+    validate:
+      failureAction: Enforce
+      message: "Supply chain violation: untagged container images are forbidden."
+      pattern:
+        spec:
+          containers:
+          - image: "*:*"
