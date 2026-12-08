@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: verified-ai-agent
+  namespace: matrix-supply-chain
+  labels:
+    matrix.role: verified-agent
+spec:
+  restartPolicy: Never
+  containers:
+  - name: signed-runtime
+    image: ghcr.io/kyverno/test-verify-image:signed
+    resources:
+      limits:
+        cpu: "100m"
+        memory: "128Mi"
