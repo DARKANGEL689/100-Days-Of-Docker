@@ -1,0 +1,59 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-core
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: temporal-core
+  template:
+    metadata:
+      labels:
+        app: temporal-core
+    spec:
+      containers:
+      - name: temporal
+        image: temporalio/temporal:latest
+        args:
+          - "server"
+          - "start-dev"
+          - "--ip"
+          - "0.0.0.0"
+          - "--port"
+          - "7233"
+          - "--ui-port"
+          - "8233"
+          - "--db-filename"
+          - "/tmp/temporal.db"
+        ports:
+        - containerPort: 7233
+          name: grpc
+        - containerPort: 8233
+          name: ui
+        readinessProbe:
+          tcpSocket:
+            port: 7233
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        resources:
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal-core-svc
+  namespace: default
+spec:
+  selector:
+    app: temporal-core
+  ports:
+  - name: grpc
+    port: 7233
+    targetPort: 7233
+  - name: ui
+    port: 8233
+    targetPort: 8233
