@@ -1,0 +1,237 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-agent-source
+  namespace: default
+data:
+  activities.py: |
+    import socket
+    import time
+    from dataclasses import dataclass
+    from temporalio import activity
+
+    @dataclass
+    class RemediationRequest:
+        target: str
+        approver: str
+
+    @activity.defn
+    async def analyze_anomaly(target: str) -> str:
+        pod = socket.gethostname()
+        print(f"[ACTIVITY 1 | POD: {pod}] Running LLM root-cause analysis on '{target}'...", flush=True)
+        time.sleep(2)
+        result = f"MEMORY_LEAK_CONFIRMED on {target} (analyzed_by={pod})"
+        print(f"[ACTIVITY 1 | POD: {pod}] Completed -> {result}", flush=True)
+        return result
+
+    @activity.defn
+    async def check_opa_boundary(target: str) -> str:
+        pod = socket.gethostname()
+        print(f"[ACTIVITY 2 | POD: {pod}] Evaluating deterministic OPA policy for '{target}'...", flush=True)
+        time.sleep(1)
+        return "REQUIRE_HUMAN"
+
+    @activity.defn
+    async def execute_remediation(req: RemediationRequest) -> str:
+        pod = socket.gethostname()
+        print(f"[ACTIVITY 3 | POD: {pod}] Executing approved remediation on '{req.target}' (approver={req.approver})...", flush=True)
+        time.sleep(1)
+        result = f"PATCHED {req.target} safely (executed_by={pod}, approved_by={req.approver})"
+        print(f"[ACTIVITY 3 | POD: {pod}] Completed -> {result}", flush=True)
+        return result
+
+  workflows.py: |
+    from dataclasses import dataclass
+    from datetime import timedelta
+    from typing import Optional
+    from temporalio import workflow
+
+    with workflow.unsafe.imports_passed_through():
+        from activities import (
+            RemediationRequest,
+            analyze_anomaly,
+            check_opa_boundary,
+            execute_remediation,
+        )
+
+    @dataclass
+    class ApprovalSignal:
+        approver: str
+        approved: bool
+
+    @workflow.defn
+    class AutonomousIncidentWorkflow:
+        def __init__(self) -> None:
+            self._stage = "INITIALIZED"
+            self._analysis: str = ""
+            self._decision: Optional[ApprovalSignal] = None
+
+        @workflow.signal
+        def human_approval(self, decision: ApprovalSignal) -> None:
+            self._decision = decision
+
+        @workflow.query
+        def get_status(self) -> dict:
+            return {
+                "stage": self._stage,
+                "analysis": self._analysis,
+                "approved": None if self._decision is None else self._decision.approved,
+            }
+
+        @workflow.run
+        async def run(self, target: str) -> dict:
+            self._stage = "ANALYZING"
+            self._analysis = await workflow.execute_activity(
+                analyze_anomaly,
+                target,
+                start_to_close_timeout=timedelta(seconds=30),
+            )
+
+            self._stage = "CHECKING_OPA_POLICY"
+            policy_verdict = await workflow.execute_activity(
+                check_opa_boundary,
+                target,
+                start_to_close_timeout=timedelta(seconds=30),
+            )
+
+            if policy_verdict == "REQUIRE_HUMAN":
+                self._stage = "AWAITING_HUMAN_APPROVAL"
+                await workflow.wait_condition(lambda: self._decision is not None)
+
+            if self._decision is None or not self._decision.approved:
+                self._stage = "ABORTED_BY_HUMAN"
+                return {
+                    "stage": self._stage,
+                    "analysis": self._analysis,
+                    "remediation": "NONE",
+                }
+
+            self._stage = "EXECUTING_REMEDIATION"
+            remediation = await workflow.execute_activity(
+                execute_remediation,
+                RemediationRequest(target=target, approver=self._decision.approver),
+                start_to_close_timeout=timedelta(seconds=30),
+            )
+            self._stage = "COMPLETED"
+            return {
+                "stage": self._stage,
+                "analysis": self._analysis,
+                "remediation": remediation,
+            }
+
+  worker.py: |
+    import asyncio
+    from temporalio.client import Client
+    from temporalio.worker import Worker
+    from activities import analyze_anomaly, check_opa_boundary, execute_remediation
+    from workflows import AutonomousIncidentWorkflow
+
+    async def main() -> None:
+        client = None
+        for _ in range(30):
+            try:
+                client = await Client.connect("temporal-core-svc:7233")
+                break
+            except Exception:
+                await asyncio.sleep(2)
+        if client is None:
+            raise RuntimeError("Could not connect to Temporal Server at temporal-core-svc:7233")
+
+        print("[WORKER] Connected to Temporal Core. Polling task queue 'matrix-ai-agents'...", flush=True)
+        with open("/tmp/worker.ready", "w", encoding="utf-8") as f:
+            f.write("ready\n")
+
+        worker = Worker(
+            client,
+            task_queue="matrix-ai-agents",
+            workflows=[AutonomousIncidentWorkflow],
+            activities=[analyze_anomaly, check_opa_boundary, execute_remediation],
+        )
+        await worker.run()
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+
+  client.py: |
+    import asyncio
+    import json
+    import sys
+    from temporalio.client import Client
+    from workflows import ApprovalSignal, AutonomousIncidentWorkflow
+
+    async def main() -> None:
+        cmd = sys.argv[1]
+        workflow_id = sys.argv[2]
+        client = await Client.connect("temporal-core-svc:7233")
+
+        if cmd == "start":
+            target = sys.argv[3]
+            await client.start_workflow(
+                AutonomousIncidentWorkflow.run,
+                target,
+                id=workflow_id,
+                task_queue="matrix-ai-agents",
+            )
+            print(json.dumps({"workflow_id": workflow_id, "status": "STARTED", "target": target}))
+
+        elif cmd == "status":
+            handle = client.get_workflow_handle(workflow_id)
+            state = await handle.query(AutonomousIncidentWorkflow.get_status)
+            print(json.dumps(state, indent=2))
+
+        elif cmd == "approve":
+            approver = sys.argv[3]
+            handle = client.get_workflow_handle(workflow_id)
+            await handle.signal(
+                AutonomousIncidentWorkflow.human_approval,
+                ApprovalSignal(approver=approver, approved=True),
+            )
+            print(json.dumps({"workflow_id": workflow_id, "signal": "human_approval", "approver": approver, "sent": True}))
+
+        elif cmd == "result":
+            handle = client.get_workflow_handle(workflow_id)
+            final_output = await handle.result()
+            print(json.dumps(final_output, indent=2))
+
+    if __name__ == "__main__":
+        asyncio.run(main())
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: durable-agent-worker
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: durable-agent-worker
+  template:
+    metadata:
+      labels:
+        app: durable-agent-worker
+    spec:
+      containers:
+      - name: worker
+        image: python:3.11-slim
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            pip install --no-cache-dir temporalio > /dev/null 2>&1
+            PYTHONPATH=/workspace python /workspace/worker.py
+        readinessProbe:
+          exec:
+            command: ["test", "-f", "/tmp/worker.ready"]
+          initialDelaySeconds: 5
+          periodSeconds: 3
+        resources:
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        volumeMounts:
+        - name: code-volume
+          mountPath: /workspace
+      volumes:
+      - name: code-volume
+        configMap:
+          name: temporal-agent-source
