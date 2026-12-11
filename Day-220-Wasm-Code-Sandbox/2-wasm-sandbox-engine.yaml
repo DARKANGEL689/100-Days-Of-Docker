@@ -1,0 +1,208 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: wasm-sandbox-source
+  namespace: default
+data:
+  sandbox_server.py: |
+    import time
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from pydantic import BaseModel
+    from wasmtime import Config, Engine, Linker, Module, Store, Trap, WasmtimeError, wat2wasm
+
+    app = FastAPI()
+
+    MAX_FUEL_CAP = 100_000
+    MAX_MEMORY_BYTES = 2 * 65536  # 128 KiB hard linear memory ceiling (2 Wasm pages)
+
+    engine_cfg = Config()
+    engine_cfg.consume_fuel = True
+    engine = Engine(engine_cfg)
+
+    class WasmExecutionRequest(BaseModel):
+        module_name: str
+        wat_code: str
+        fuel_budget: int = 50_000
+
+    @app.get("/health")
+    def health():
+        return {"status": "armed", "runtime": "wasmtime-zero-capability", "max_memory_bytes": MAX_MEMORY_BYTES}
+
+    @app.post("/v1/sandbox/execute")
+    def execute_untrusted_wasm(payload: WasmExecutionRequest):
+        started = time.perf_counter()
+        budget = max(1_000, min(payload.fuel_budget, MAX_FUEL_CAP))
+
+        try:
+            wasm_bytes = wat2wasm(payload.wat_code)
+            module = Module(engine, wasm_bytes)
+        except WasmtimeError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "module": payload.module_name,
+                    "status": "COMPILATION_ERROR",
+                    "detail": str(exc),
+                },
+            )
+
+        # Fresh disposable Store per request: zero cross-execution memory leakage
+        store = Store(engine)
+        store.set_fuel(budget)
+        store.set_limits(
+            memory_size=MAX_MEMORY_BYTES,
+            instances=1,
+            memories=1,
+            tables=1,
+        )
+
+        # Zero-Capability Linker: no host filesystem, no env vars, no sockets
+        linker = Linker(engine)
+
+        try:
+            instance = linker.instantiate(store, module)
+        except WasmtimeError as exc:
+            msg = str(exc)
+            violation = "CAPABILITY_VIOLATION" if "unknown import" in msg.lower() else "MEMORY_LIMIT_EXCEEDED"
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "module": payload.module_name,
+                    "status": violation,
+                    "detail": msg,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                },
+            )
+
+        run_fn = instance.exports(store).get("run")
+        if run_fn is None:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "module": payload.module_name,
+                    "status": "MISSING_EXPORT",
+                    "detail": "Untrusted Wasm module must export function 'run'",
+                },
+            )
+
+        try:
+            output = run_fn(store)
+            remaining = store.get_fuel()
+            consumed = budget - remaining
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "module": payload.module_name,
+                    "status": "EXECUTED_SAFELY",
+                    "result": output,
+                    "fuel_budget": budget,
+                    "fuel_consumed": consumed,
+                    "fuel_remaining": remaining,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                },
+            )
+        except (Trap, WasmtimeError) as exc:
+            msg = str(exc)
+            is_fuel = "fuel" in msg.lower()
+            return JSONResponse(
+                status_code=429 if is_fuel else 403,
+                content={
+                    "module": payload.module_name,
+                    "status": "CPU_FUEL_EXHAUSTED" if is_fuel else "RUNTIME_TRAP",
+                    "fuel_budget": budget,
+                    "fuel_consumed": budget if is_fuel else None,
+                    "detail": msg,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 3),
+                },
+            )
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: wasm-code-sandbox
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: wasm-code-sandbox
+  template:
+    metadata:
+      labels:
+        app: wasm-code-sandbox
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+      - name: bootstrap-pydeps
+        image: python:3.11-slim
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            pip install --no-cache-dir --target /opt/pydeps fastapi uvicorn wasmtime > /dev/null 2>&1
+            chmod -R a+rX /opt/pydeps
+        volumeMounts:
+        - name: pydeps
+          mountPath: /opt/pydeps
+      containers:
+      - name: wasm-sandbox
+        image: python:3.11-slim
+        command: ["python", "-m", "uvicorn", "sandbox_server:app", "--host", "0.0.0.0", "--port", "8080"]
+        env:
+        - name: PYTHONPATH
+          value: "/opt/pydeps:/workspace"
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+        ports:
+        - containerPort: 8080
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 10001
+          runAsGroup: 10001
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 3
+          periodSeconds: 5
+        resources:
+          limits:
+            cpu: "500m"
+            memory: "512Mi"
+        volumeMounts:
+        - name: pydeps
+          mountPath: /opt/pydeps
+          readOnly: true
+        - name: code-volume
+          mountPath: /workspace
+          readOnly: true
+        - name: tmp-ephemeral
+          mountPath: /tmp
+      volumes:
+      - name: pydeps
+        emptyDir: {}
+      - name: tmp-ephemeral
+        emptyDir:
+          sizeLimit: 16Mi
+      - name: code-volume
+        configMap:
+          name: wasm-sandbox-source
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: wasm-sandbox-svc
+  namespace: default
+spec:
+  selector:
+    app: wasm-code-sandbox
+  ports:
+  - port: 8080
+    targetPort: 8080
