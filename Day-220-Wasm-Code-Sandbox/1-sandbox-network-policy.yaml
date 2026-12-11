@@ -1,0 +1,17 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wasm-sandbox-zero-egress
+  namespace: default
+spec:
+  podSelector:
+    matchLabels:
+      app: wasm-code-sandbox
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - ports:
+    - protocol: TCP
+      port: 8080
+  egress: []
