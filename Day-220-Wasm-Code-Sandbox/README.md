@@ -1,0 +1,8 @@
+## Day 220: Zero-Trust WebAssembly Code Sandboxing (Wasmtime & Fuel Metering)
+
+**Objective:** Safely execute untrusted, LLM-generated code without exposing the shared Linux kernel, host filesystem, or cluster network by engineering a defense-in-depth WebAssembly (Wasmtime) capability sandbox backed by instruction-level CPU fuel metering, linear memory ceilings, and hardened Kubernetes Pod Security Standards.
+
+### Architecture & Engineering Logs
+1. **Defense-in-Depth Pod & Network Hardening:** Enforced a strict zero-egress `NetworkPolicy` alongside `automountServiceAccountToken: false`, `runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, and `RuntimeDefault` seccomp. Used an `initContainer` to populate Python/Wasmtime dependencies into a volume mounted read-only into the runtime container.
+2. **Capability-Based Wasmtime Isolation:** Engineered a FastAPI execution gateway compiling WAT payloads via `wat2wasm` into disposable per-request Wasmtime `Store` instances. Enforced a zero-import `Linker` (denying host filesystem, env, and socket calls), a hard 128 KiB linear memory ceiling (`store.set_limits`), and deterministic instruction budgets (`store.set_fuel`).
+3. **Four-Vector Adversarial Audit:** Executed live tests validating sub-millisecond benign computation (`5050` with exact fuel telemetry), instant HTTP 429 `CPU_FUEL_EXHAUSTED` traps against infinite loops, HTTP 403 `MEMORY_LIMIT_EXCEEDED` blocks against 6.4 MiB allocation bombs, and HTTP 403 `CAPABILITY_VIOLATION` rejections against `wasi_snapshot_preview1::path_open` escape attempts.
